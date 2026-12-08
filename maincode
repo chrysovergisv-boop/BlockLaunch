@@ -1,0 +1,444 @@
+import subprocess
+import threading
+import time
+import webbrowser
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from tkinter import messagebox
+from urllib.parse import parse_qs, urlparse
+
+import customtkinter as ctk
+import minecraft_launcher_lib
+from minecraft_launcher_lib import exceptions
+
+
+# ==========================================
+# BLOCKLAUNCH CONFIGURATION
+# ==========================================
+
+# Must be an Entra app registration that YOU own and that Mojang has
+# approved for the Minecraft API.
+CLIENT_ID = "b9bba4b6-84d9-46c8-b067-1493f54e1118"
+
+# In your Entra app registration:
+#   Authentication -> Add a platform -> "Mobile and desktop applications"
+#   -> add the custom redirect URI:  http://localhost
+#   -> "Allow public client flows" = Yes
+# Microsoft ignores the port for http://localhost, so the app can pick
+# any free port at login time (see start_callback_server).
+
+LOGIN_TIMEOUT_SECONDS = 180
+
+MINECRAFT_DIR = minecraft_launcher_lib.utils.get_minecraft_directory()
+
+account = None
+installing = False
+logging_in = False
+
+
+# ==========================================
+# HELPER FUNCTIONS (safe to call from threads)
+# ==========================================
+
+def set_status(text):
+    app.after(0, lambda: status_label.configure(text=text))
+
+
+def show_error(title, text):
+    app.after(0, lambda: messagebox.showerror(title, text))
+
+
+def show_info(title, text):
+    app.after(0, lambda: messagebox.showinfo(title, text))
+
+
+def set_play_button(enabled):
+    app.after(
+        0,
+        lambda: play_button.configure(
+            state="normal" if enabled else "disabled"
+        )
+    )
+
+
+def set_login_button(enabled):
+    app.after(
+        0,
+        lambda: login_button.configure(
+            state="normal" if enabled else "disabled"
+        )
+    )
+
+
+# ==========================================
+# LOCAL REDIRECT LISTENER
+# ==========================================
+
+SUCCESS_PAGE = (
+    b"<!doctype html><html><head><meta charset='utf-8'>"
+    b"<title>BlockLaunch</title></head>"
+    b"<body style='font-family:Arial,sans-serif;text-align:center;"
+    b"margin-top:15vh'>"
+    b"<h2>Sign-in received</h2>"
+    b"<p>You can close this tab and return to BlockLaunch.</p>"
+    b"</body></html>"
+)
+
+
+class CallbackHandler(BaseHTTPRequestHandler):
+    """Receives Microsoft's redirect on 127.0.0.1 and stores its path."""
+
+    def do_GET(self):
+        query = parse_qs(urlparse(self.path).query)
+
+        # Ignore unrelated requests (e.g. /favicon.ico).
+        if "code" not in query and "error" not in query:
+            self.send_response(404)
+            self.end_headers()
+            return
+
+        self.server.callback_path = self.path
+
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(SUCCESS_PAGE)))
+        self.end_headers()
+        self.wfile.write(SUCCESS_PAGE)
+
+    def log_message(self, format, *args):
+        # Never log requests: the path contains the authorization code.
+        pass
+
+
+def start_callback_server():
+    # Port 0 = let the OS choose a free port.
+    # Bound to loopback only, so it is not reachable from the network.
+    server = HTTPServer(("127.0.0.1", 0), CallbackHandler)
+    server.callback_path = None
+    server.timeout = 1
+    return server
+
+
+def wait_for_callback(server, timeout_seconds):
+    deadline = time.monotonic() + timeout_seconds
+
+    while server.callback_path is None and time.monotonic() < deadline:
+        server.handle_request()
+
+    return server.callback_path
+
+
+# ==========================================
+# MICROSOFT AUTHENTICATION
+# ==========================================
+
+def microsoft_login():
+    global logging_in
+
+    if logging_in or installing:
+        return
+
+    if not CLIENT_ID:
+        messagebox.showerror(
+            "Configuration Error",
+            "Microsoft Client ID is missing."
+        )
+        return
+
+    logging_in = True
+    login_button.configure(state="disabled")
+    play_button.configure(state="disabled")
+    status_label.configure(text="Preparing Microsoft login...")
+
+    threading.Thread(target=login_worker, daemon=True).start()
+
+
+def login_worker():
+    global account, logging_in
+
+    server = None
+
+    try:
+        server = start_callback_server()
+        redirect_uri = f"http://localhost:{server.server_address[1]}"
+
+                # Generate secure login URL, state and PKCE verifier.
+        login_url, state, verifier = (
+            minecraft_launcher_lib.microsoft_account
+            .get_secure_login_data(CLIENT_ID, redirect_uri)
+        )
+
+        # Force Microsoft to show the "Pick an account" screen
+        # instead of silently reusing the browser's current session.
+        separator = "&" if "?" in login_url else "?"
+        login_url += f"{separator}prompt=select_account"
+
+        # Open Microsoft's official login page.
+        webbrowser.open(login_url)
+        set_status("Waiting for Microsoft sign-in in your browser...")
+
+        callback_path = wait_for_callback(server, LOGIN_TIMEOUT_SECONDS)
+
+        if callback_path is None:
+            account = None
+            set_status("Login timed out.")
+            return
+
+        # Microsoft reports problems (e.g. user declined) via ?error=...
+        query = parse_qs(urlparse(callback_path).query)
+        if "error" in query:
+            description = query.get(
+                "error_description", query["error"]
+            )[0]
+            raise ValueError(f"Microsoft sign-in failed: {description}")
+
+        # Validate state and extract authorization code.
+        auth_code = (
+            minecraft_launcher_lib.microsoft_account
+            .parse_auth_code_url(redirect_uri + callback_path, state)
+        )
+
+        if not auth_code:
+            raise ValueError("No authorization code was found.")
+
+        set_status("Verifying Microsoft and Minecraft account...")
+
+        # Complete Microsoft and Minecraft authentication.
+        # This also checks Minecraft ownership.
+        new_account = (
+            minecraft_launcher_lib.microsoft_account
+            .complete_login(
+                CLIENT_ID,
+                None,
+                redirect_uri,
+                auth_code,
+                verifier
+            )
+        )
+
+        if not new_account.get("access_token"):
+            raise ValueError(
+                "Minecraft authentication did not return an access token."
+            )
+
+        if not new_account.get("id") or not new_account.get("name"):
+            raise ValueError("Minecraft profile information is missing.")
+
+        account = new_account
+        name = account["name"]
+
+        set_status(f"Logged in as: {name}")
+        set_play_button(True)
+
+        show_info(
+            "Login Successful",
+            f"Welcome, {name}!\n\n"
+            "Minecraft account authentication and ownership "
+            "verification succeeded."
+        )
+
+    except exceptions.AccountNotOwnMinecraft:
+        account = None
+        set_play_button(False)
+        set_status("Minecraft ownership not verified.")
+
+        show_error(
+            "Minecraft Not Owned",
+            "This Microsoft account does not own Minecraft Java Edition.\n\n"
+            "You must own the game to use BlockLaunch."
+        )
+
+    except exceptions.AzureAppNotPermitted:
+        account = None
+        set_play_button(False)
+        set_status("Minecraft API access not approved.")
+
+        show_error(
+            "App Not Approved",
+            "BlockLaunch's Microsoft Application ID has not been "
+            "authorized to use the Minecraft API.\n\n"
+            "You must receive Mojang approval before this login "
+            "can complete."
+        )
+
+    except Exception as error:
+        account = None
+        set_play_button(False)
+        set_status("Microsoft login failed.")
+        show_error("Login Failed", str(error))
+
+    finally:
+        if server is not None:
+            server.server_close()
+
+        logging_in = False
+        set_login_button(True)
+
+
+# ==========================================
+# INSTALL AND LAUNCH MINECRAFT
+# ==========================================
+
+def install_and_launch():
+    global installing
+
+    if installing or logging_in:
+        return
+
+    if account is None:
+        messagebox.showerror(
+            "Login Required",
+            "Sign in with Microsoft and verify Minecraft ownership first."
+        )
+        return
+
+    version = version_entry.get().strip()
+
+    if not version:
+        messagebox.showerror("Missing Version", "Enter a Minecraft version.")
+        return
+
+    installing = True
+    play_button.configure(state="disabled")
+    login_button.configure(state="disabled")
+    status_label.configure(text=f"Installing Minecraft {version}...")
+
+    def worker():
+        global installing
+
+        try:
+            # Install the selected official Minecraft version.
+            minecraft_launcher_lib.install.install_minecraft_version(
+                version,
+                MINECRAFT_DIR
+            )
+
+            set_status("Preparing Minecraft launch...")
+
+            # Use the authenticated Minecraft profile.
+            options = {
+                "username": account["name"],
+                "uuid": account["id"],
+                "token": account["access_token"],
+                "launcherName": "BlockLaunch",
+                "launcherVersion": "1.0"
+            }
+
+            command = (
+                minecraft_launcher_lib.command
+                .get_minecraft_command(version, MINECRAFT_DIR, options)
+            )
+
+            subprocess.Popen(command, cwd=MINECRAFT_DIR)
+
+            set_status(f"Minecraft {version} launched!")
+
+        except Exception as error:
+            show_error("Minecraft Launch Failed", str(error))
+            set_status("Launch failed.")
+
+        finally:
+            installing = False
+            set_play_button(account is not None)
+            set_login_button(True)
+
+    threading.Thread(target=worker, daemon=True).start()
+
+
+# ==========================================
+# GRAPHICAL INTERFACE
+# ==========================================
+
+ctk.set_appearance_mode("dark")
+ctk.set_default_color_theme("blue")
+
+app = ctk.CTk()
+
+app.title("BlockLaunch")
+app.geometry("650x470")
+app.resizable(False, False)
+
+
+title = ctk.CTkLabel(
+    app,
+    text="BLOCKLAUNCH",
+    font=("Arial", 34, "bold")
+)
+title.pack(pady=(35, 5))
+
+
+subtitle = ctk.CTkLabel(
+    app,
+    text="Minecraft Java Edition Launcher",
+    font=("Arial", 14)
+)
+subtitle.pack(pady=5)
+
+
+status_label = ctk.CTkLabel(
+    app,
+    text="Not logged in",
+    font=("Arial", 13)
+)
+status_label.pack(pady=15)
+
+
+login_button = ctk.CTkButton(
+    app,
+    text="Login with Microsoft",
+    width=250,
+    height=42,
+    command=microsoft_login
+)
+login_button.pack(pady=10)
+
+
+version_label = ctk.CTkLabel(
+    app,
+    text="Minecraft Version",
+    font=("Arial", 14)
+)
+version_label.pack(pady=(20, 5))
+
+
+version_entry = ctk.CTkEntry(
+    app,
+    width=250,
+    placeholder_text="Example: 1.21.11"
+)
+version_entry.pack()
+
+
+# Get latest Minecraft release
+try:
+    latest = minecraft_launcher_lib.utils.get_latest_version()
+    version_entry.insert(0, latest["release"])
+except Exception:
+    version_entry.insert(0, "1.21.11")
+
+
+play_button = ctk.CTkButton(
+    app,
+    text="PLAY",
+    width=250,
+    height=50,
+    font=("Arial", 19, "bold"),
+    state="disabled",
+    command=install_and_launch
+)
+play_button.pack(pady=25)
+
+
+footer = ctk.CTkLabel(
+    app,
+    text=(
+        "Independent third-party launcher. Not an official Minecraft "
+        "product.\nNot approved by or associated with Mojang Studios "
+        "or Microsoft."
+    ),
+    font=("Arial", 10),
+    text_color="gray"
+)
+footer.pack(pady=5)
+
+
+app.mainloop()
